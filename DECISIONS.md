@@ -1,19 +1,27 @@
 # Decision Notes — TableTap Schema-per-Tenant MCP Server
 
-## 1. Two Key Decisions & Rejected Alternatives
+## 1. Two Key Decisions and Rejected Alternatives
 
-### Decision 1: PostgreSQL `EXCLUDE USING gist` Constraint for Concurrency
-- **Decision**: Enforce no-double-booking in PostgreSQL with `EXCLUDE USING gist (table_id WITH =, tstzrange(starts_at, ends_at, '[)') WITH &&) WHERE (status = 'confirmed')`.
-- **Rejected Alternative**: Python-only overlap queries (`SELECT` before `INSERT` or `SELECT ... FOR UPDATE`). Application checks race under simultaneous requests, and row locks on empty slots do not prevent concurrent inserts without coarse table locks.
+### Decision 1: PostgreSQL GiST Exclusion Constraint for Concurrency
 
-### Decision 2: `SET LOCAL search_path TO "<schema>"` per Transaction
-- **Decision**: Validate `schema_name` against `^[a-z][a-z0-9_]{1,62}$` (rejecting `public`, `information_schema`, `pg_*`), then run `SET LOCAL search_path TO "<schema>"` (omitting `public`) at the start of each tenant transaction.
-- **Rejected Alternative**: Separate SQLAlchemy engines per tenant or passing `schema_name` into every query. Per-tenant pools exhaust database connections as tenants grow, whereas `SET LOCAL` automatically resets on `COMMIT`/`ROLLBACK` so pooled connections cannot leak tenant state.
+**Decision:** Enforce booking conflict prevention at the database level using a PostgreSQL `EXCLUDE USING gist` constraint on `table_id` and overlapping `tstzrange(starts_at, ends_at, '[)')` ranges, applying only to confirmed bookings.
+
+**Rejected alternative:** Application-only overlap checks using `SELECT` before `INSERT`. Two simultaneous requests can both pass the check before either inserts its booking. Database-level enforcement provides a reliable concurrency guarantee.
+
+### Decision 2: Transaction-scoped Tenant Schema Selection
+
+**Decision:** Resolve the caller's token through the central tenant registry, validate the tenant schema name, and execute `SET LOCAL search_path` within the tenant transaction.
+
+**Rejected alternative:** Separate SQLAlchemy engines and connection pools for every tenant, or manually specifying the schema in every query. Separate pools increase connection-management overhead, while manually specifying schemas throughout the application increases the risk of incorrect tenant selection. Transaction-scoped `SET LOCAL` ensures the setting does not persist after the transaction ends.
 
 ## 2. Least Certain Part
-- **Cross-schema DDL evolution over time**: Alembic tracks `public.tenants`, while `provision_tenant()` creates per-tenant `tables` and `bookings` via `Base.metadata.create_all` with `schema_translate_map`. Future column changes to `bookings` would require iterating over all `schema_name` entries in `public.tenants` inside an Alembic migration, raising lock-time and partial-failure concerns at high tenant counts.
+
+**Cross-schema database migrations over time:** Alembic tracks the central registry, while tenant-specific tables are created in individual schemas. As the number of tenants grows, future changes to tenant tables must be applied across all existing tenant schemas. A failure partway through this process could leave tenants on different schema versions. A more robust migration orchestration strategy would be necessary at larger scale.
 
 ## 3. Assumptions About Open Details
-- **Tenant offboarding**: Soft-disable via `tenants.is_active = false` so API access stops immediately while preserving booking history.
-- **Transport authentication**: `streamable-http` / `sse` authenticate per-request via `Authorization: Bearer` or `X-API-Token` headers; `stdio` has no HTTP headers, so it reads `TABLETAP_TOKEN` from the process environment.
-- **Timezones & intervals**: All timestamps normalize to UTC (`list_bookings` filters by UTC calendar day). Bookings last 2 hours over half-open `[starts_at, ends_at)` ranges, allowing back-to-back bookings (`18:00–20:00`, `20:00–22:00`), and `cancelled` bookings immediately release their slot.
+
+- **Tenant offboarding:** Tenants are soft-disabled by setting `is_active = false`. This immediately prevents further API access while retaining their schemas and booking history.
+- **Transport authentication:** HTTP requests authenticate using `Authorization: Bearer` or `X-API-Token`. STDIO requests use `TABLETAP_TOKEN` from the process environment because HTTP headers are unavailable.
+- **Timezone handling:** Incoming timestamps are normalized to UTC. `list_bookings(date)` interprets the supplied date as a UTC calendar date.
+- **Booking duration and intervals:** Every booking lasts exactly two hours. Time ranges use the half-open interval `[starts_at, ends_at)`, allowing back-to-back bookings without overlap.
+- **Cancellation:** Cancelling a confirmed booking changes its status to `cancelled`, immediately releasing the time slot for another booking.
