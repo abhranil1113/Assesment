@@ -37,7 +37,7 @@ def list_bookings(schema_name: str, target_date: date) -> list[dict]:
             session.execute(
                 select(Booking)
                 .where(Booking.starts_at >= day_start, Booking.starts_at < day_end)
-                .order_by(Booking.starts_at.asc())
+                .order_by(Booking.starts_at.asc(), Booking.id.asc())
             )
             .scalars()
             .all()
