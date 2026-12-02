@@ -85,9 +85,12 @@ def create_booking(
         try:
             session.flush()
         except IntegrityError as exc:
-            raise ValueError(
-                "Time slot overlaps with an existing confirmed booking"
-            ) from exc
+            pgcode = getattr(exc.orig, "pgcode", None)
+            if pgcode == "23P01" or "excl_bookings_no_overlap" in str(exc.orig):
+                raise ValueError(
+                    "Time slot overlaps with an existing confirmed booking"
+                ) from exc
+            raise ValueError(f"Booking constraint violation: {exc.orig}") from exc
 
         return _serialize_booking(booking)
 

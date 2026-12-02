@@ -28,6 +28,14 @@ def _extract_token(ctx: Context | None) -> str:
     return os.getenv("TABLETAP_TOKEN", "").strip()
 
 
+def _parse_iso_datetime(value: str) -> datetime:
+    """Parse ISO-8601 datetime strings including trailing 'Z' on Python 3.10+."""
+    cleaned = value.strip()
+    if cleaned.endswith(("Z", "z")):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    return datetime.fromisoformat(cleaned)
+
+
 @mcp.tool()
 def list_bookings(date: str, ctx: Context | None = None) -> list[dict]:
     """List all bookings for the authenticated restaurant on YYYY-MM-DD (UTC)."""
@@ -56,7 +64,7 @@ def create_booking(
     try:
         tenant = tenant_service.resolve_tenant(_extract_token(ctx))
         try:
-            start_dt = datetime.fromisoformat(starts_at.strip())
+            start_dt = _parse_iso_datetime(starts_at)
         except ValueError as exc:
             raise ValueError(
                 f"Invalid starts_at {starts_at!r}; expected ISO-8601 datetime"
@@ -85,7 +93,14 @@ def cancel_booking(booking_id: int, ctx: Context | None = None) -> dict:
 def main() -> None:
     settings.validate()
     tenant_service.seed_initial_tenants()
-    mcp.run(transport=settings.MCP_TRANSPORT)
+    if settings.MCP_TRANSPORT in {"sse", "streamable-http"}:
+        mcp.run(
+            transport=settings.MCP_TRANSPORT,
+            host=settings.HOST,
+            port=settings.PORT,
+        )
+    else:
+        mcp.run(transport=settings.MCP_TRANSPORT)
 
 
 if __name__ == "__main__":

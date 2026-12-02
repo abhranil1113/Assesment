@@ -1,4 +1,5 @@
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database.base import Base
@@ -46,35 +47,38 @@ def provision_tenant(
         raise ValueError("api_token must not be empty")
 
     with engine.begin() as conn:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS btree_gist"))
+        has_ext = conn.execute(
+            text("SELECT 1 FROM pg_extension WHERE extname = 'btree_gist'")
+        ).scalar_one_or_none()
+        if not has_ext:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS btree_gist"))
 
-        session = Session(bind=conn, autoflush=False, autocommit=False)
-        tenant = Tenant(
-            name=name.strip(),
-            schema_name=schema_name,
-            api_token=api_token.strip(),
-            is_active=True,
-        )
-        session.add(tenant)
-        session.flush()
-
-        conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
-        Base.metadata.create_all(
-            bind=conn.execution_options(schema_translate_map={None: schema_name}),
-            tables=[RestaurantTable.__table__, Booking.__table__],
-        )
-
-        if initial_tables:
-            session.execute(text(f'SET LOCAL search_path TO "{schema_name}"'))
-            for table_number, capacity in initial_tables:
-                session.add(
-                    RestaurantTable(table_number=table_number, capacity=capacity)
-                )
+        with Session(bind=conn, autoflush=False, autocommit=False) as session:
+            tenant = Tenant(
+                name=name.strip(),
+                schema_name=schema_name,
+                api_token=api_token.strip(),
+                is_active=True,
+            )
+            session.add(tenant)
             session.flush()
 
-        session.expunge(tenant)
-        session.close()
-        return tenant
+            conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+            Base.metadata.create_all(
+                bind=conn.execution_options(schema_translate_map={None: schema_name}),
+                tables=[RestaurantTable.__table__, Booking.__table__],
+            )
+
+            if initial_tables:
+                session.execute(text(f'SET LOCAL search_path TO "{schema_name}"'))
+                for table_number, capacity in initial_tables:
+                    session.add(
+                        RestaurantTable(table_number=table_number, capacity=capacity)
+                    )
+                session.flush()
+
+            session.expunge(tenant)
+            return tenant
 
 
 def seed_initial_tenants() -> None:
@@ -99,9 +103,13 @@ def seed_initial_tenants() -> None:
 
     for name, schema_name, token, tables in defaults:
         if schema_name not in existing:
-            provision_tenant(
-                name=name,
-                schema_name=schema_name,
-                api_token=token,
-                initial_tables=tables,
-            )
+            try:
+                provision_tenant(
+                    name=name,
+                    schema_name=schema_name,
+                    api_token=token,
+                    initial_tables=tables,
+                )
+            except IntegrityError:
+                # Another worker/process seeded the same initial tenant concurrently
+                pass
