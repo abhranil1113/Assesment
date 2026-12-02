@@ -9,6 +9,12 @@ dependencies = [
     "psycopg2-binary>=2.9.9",
     "alembic>=1.13.1",
     "python-dotenv>=1.0.1",
+    "mcp>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
 ]
 
 [build-system]
